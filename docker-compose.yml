@@ -1,0 +1,53 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sreg
+      POSTGRES_PASSWORD: sreg
+      POSTGRES_DB: software_registration
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sreg"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  metadata-service:
+    build: ./metadata-service
+    ports:
+      - "8001:8001"
+    environment:
+      DATABASE_URL: postgresql://sreg:sreg@postgres:5432/software_registration
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8001/health')\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  artifact-service:
+    build: ./artifact-service
+    ports:
+      - "8002:8002"
+    environment:
+      HARBOR_URL: ${HARBOR_URL:-https://harbor.example.com}
+      HARBOR_USERNAME: ${HARBOR_USERNAME:-robot$$sreg}
+      HARBOR_PASSWORD: ${HARBOR_PASSWORD:-changeme}
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8002/health')\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  orchestrator:
+    build: ./orchestrator
+    ports:
+      - "8000:8000"
+    depends_on:
+      metadata-service:
+        condition: service_healthy
+      artifact-service:
+        condition: service_healthy

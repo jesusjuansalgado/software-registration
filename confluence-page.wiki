@@ -1,0 +1,387 @@
+h1. Software Registration Service
+
+{toc:minLevel=2|maxLevel=3}
+
+This document describes the *Software Registration Service*, a distributed system that accepts software artifacts and their metadata, validates and ingests them atomically, and exposes lifecycle operations (register, update, delete) through a single REST interface.
+
+----
+
+h2. Overview
+
+Registering software in an enterprise environment involves two independent concerns:
+
+* *Artifact storage* — pulling a container image (or Helm chart, binary) into an internal registry (Harbor) after security scanning.
+* *Metadata persistence* — recording structured information (name, version, vendor, license, tags) in a PostgreSQL database.
+
+Both concerns must succeed or fail together. An artifact without a metadata record — or metadata that points to a non-existent artifact — is a corrupted state. This service prevents both via a *saga-based orchestration pattern*.
+
+----
+
+h2. Architecture
+
+h3. Service Map
+
+{panel:title=Service topology|borderStyle=solid|borderColor=#999|titleBGColor=#f0f0f0}
+||Service||Port||Exposed to clients?||Responsibility||
+|Orchestrator|8000|Yes|Single entry point; coordinates the saga|
+|Metadata Service|8001|No (internal)|Validates and persists metadata in PostgreSQL|
+|Artifact Service|8002|No (internal)|Validates, scans, and imports artifacts into Harbor|
+|PostgreSQL|5432|No (internal)|Persistent metadata store|
+|Harbor|external|No (internal)|Container/artifact registry|
+{panel}
+
+Clients talk *only* to the orchestrator. The metadata and artifact services are internal and must not be exposed to the public network.
+
+h3. Component Diagram
+
+{code:language=none}
+                 ┌──────────────────────────────────────────────────┐
+  Client  ──────▶│  Orchestrator  :8000                             │
+                 │  POST /registrations                             │
+                 │  PUT  /registrations/{id}                        │
+                 │  DELETE /registrations/{id}                      │
+                 └──────────┬───────────────────┬───────────────────┘
+                            │                   │
+               ┌────────────▼──────┐   ┌────────▼──────────────┐
+               │  Metadata Service │   │  Artifact Service     │
+               │  :8001 (internal) │   │  :8002 (internal)     │
+               │  /validate        │   │  /validate            │
+               │  /ingest          │   │  /import              │
+               │  /registrations/* │   │  /update/:id          │
+               │  /internal/*      │   │  /delete/:id          │
+               └────────┬──────────┘   └──────────┬────────────┘
+                        │                         │
+               ┌────────▼──────────┐    ┌─────────▼───────────┐
+               │    PostgreSQL     │    │       Harbor        │
+               │  software_reg DB  │    │  (artifact registry)│
+               └───────────────────┘    └─────────────────────┘
+{code}
+
+----
+
+h2. API Reference
+
+h3. Register a Software Artifact
+
+{panel:borderStyle=solid|borderColor=#0052CC|titleBGColor=#DEEBFF|title=POST /registrations}
+Creates a new registration. Both metadata and artifact must pass validation; on any failure the entire transaction is rolled back.
+
+*Request body*
+{code:language=json}
+{
+  "metadata": {
+    "name": "my-service",
+    "version": "2.1.0",
+    "description": "Core processing service",
+    "vendor": "Acme Corp",
+    "license": "Apache-2.0",
+    "tags": ["backend", "critical"],
+    "extra": {}
+  },
+  "artifact_type": "docker",
+  "artifact_reference": "docker.io/acme/my-service:2.1.0",
+  "project": "acme-prod"
+}
+{code}
+
+*Success — 201 Created*
+{code:language=json}
+{
+  "registration_id": "a1b2c3d4-...",
+  "metadata_id": "e5f6g7h8-...",
+  "artifact_digest": "sha256:abcdef...",
+  "harbor_url": "https://harbor.example.com/harbor/projects/acme-prod/...",
+  "status": "registered"
+}
+{code}
+
+*artifact_type* values: {{docker}}, {{helm}}, {{generic}}
+{panel}
+
+h3. Update a Registration
+
+{panel:borderStyle=solid|borderColor=#0052CC|titleBGColor=#DEEBFF|title=PUT /registrations/\{registration_id\}}
+Updates metadata and, optionally, the artifact. Because Docker images embed metadata as labels, supplying a new {{artifact_reference}} triggers a re-pull into Harbor with updated labels. Supplying no new reference updates only labels on the existing image.
+
+*Request body*
+{code:language=json}
+{
+  "metadata": {
+    "name": "my-service",
+    "version": "2.2.0",
+    "vendor": "Acme Corp"
+  },
+  "artifact_reference": "docker.io/acme/my-service:2.2.0",
+  "project": "acme-prod"
+}
+{code}
+
+*Success — 200 OK*
+{code:language=json}
+{
+  "registration_id": "a1b2c3d4-...",
+  "metadata_id": "e5f6g7h8-...",
+  "artifact_digest": "sha256:newdigest...",
+  "status": "updated"
+}
+{code}
+{panel}
+
+h3. Delete a Registration
+
+{panel:borderStyle=solid|borderColor=#0052CC|titleBGColor=#DEEBFF|title=DELETE /registrations/\{registration_id\}}
+Deletes both the artifact from Harbor and the metadata from PostgreSQL. If either deletion fails the transaction is rolled back and the error is returned.
+
+*Success — 200 OK*
+{code:language=json}
+{
+  "registration_id": "a1b2c3d4-...",
+  "status": "deleted"
+}
+{code}
+{panel}
+
+h3. Error Response Format
+
+All services — including upstream errors surfaced by the orchestrator — return the same structured error envelope:
+
+{code:language=json}
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Metadata validation failed",
+    "service": "metadata-service",
+    "detail": [
+      "'version' must be semver (got '2.x')"
+    ]
+  }
+}
+{code}
+
+||HTTP Status||Code||Meaning||
+|422|VALIDATION_ERROR|Metadata or artifact failed validation rules|
+|404|NOT_FOUND|Registration ID does not exist|
+|502|UPSTREAM_ERROR|Downstream service (Harbor, metadata DB) returned an error|
+
+----
+
+h2. Transaction Safety: The Saga Pattern
+
+The orchestrator implements a *choreography saga* with explicit compensation steps. There are no distributed locks or two-phase commit protocols. Each step is either committed or rolled back individually.
+
+h3. Register Saga
+
+{code:language=none}
+Step 1  ──▶  validate metadata         (metadata-service)
+Step 2  ──▶  validate artifact         (artifact-service)
+Step 3  ──▶  ingest metadata           (metadata-service)  ◀── compensable
+Step 4  ──▶  import artifact to Harbor (artifact-service)  ◀── compensable
+Step 5  ──▶  link artifact info back   (metadata-service, internal)
+
+Compensation log:
+  Step 4 fails  →  DELETE ingested metadata record
+  Step 5 fails  →  DELETE artifact from Harbor + DELETE metadata record
+{code}
+
+h3. Update Saga
+
+{code:language=none}
+Step 1  ──▶  fetch current registration state
+Step 2  ──▶  validate new metadata
+Step 3  ──▶  update artifact in Harbor (if new reference supplied)  ◀── compensable
+Step 4  ──▶  update metadata in PostgreSQL
+
+Compensation log:
+  Step 4 fails  →  restore previous artifact in Harbor
+{code}
+
+h3. Delete Saga
+
+{code:language=none}
+Step 1  ──▶  fetch current registration state
+Step 2  ──▶  delete artifact from Harbor  ◀── compensable
+Step 3  ──▶  delete metadata from PostgreSQL
+
+Compensation log:
+  Step 3 fails  →  re-import artifact into Harbor
+{code}
+
+{note}
+*Compensation failures* — if a compensation step itself fails, the error is logged at {{ERROR}} level. A dead-letter alerting hook should be wired to these log lines so an operator can intervene manually. This is an expected operational concern of the saga pattern.
+{note}
+
+----
+
+h2. Metadata Validation Rules
+
+The metadata service enforces the following rules before any data is written:
+
+||Field||Rule||
+|{{name}}|Required; minimum 2 characters|
+|{{version}}|Required; must be a valid *semver* string (e.g. {{1.2.3}}, {{2.0.0-alpha.1}})|
+|{{vendor}}|Optional; maximum 200 characters|
+|{{tags}}|Optional; list of strings|
+|{{extra}}|Optional; arbitrary JSON object|
+
+----
+
+h2. Artifact Validation & Security
+
+The artifact service applies two layers of checks:
+
+h3. Reference Validation (static)
+
+* {{artifact_reference}} must not be empty.
+* For {{docker}} type: the reference must contain a colon tag separator (e.g. {{myimage:1.0.0}}).
+
+h3. Harbor Reachability & Security Scan (dynamic)
+
+# The artifact is checked for reachability against Harbor before any write.
+# After import, a *Trivy security scan* is triggered via Harbor's scan API.
+# If the scan returns severity {{Critical}} or {{High}}, the just-imported artifact is *immediately deleted* and the registration is rejected with HTTP 422.
+
+----
+
+h2. Database Schema
+
+The metadata service manages a single table in PostgreSQL:
+
+{code:language=sql}
+CREATE TABLE software_registrations (
+    metadata_id        TEXT PRIMARY KEY,
+    registration_id    TEXT,
+    name               TEXT NOT NULL,
+    version            TEXT NOT NULL,
+    description        TEXT,
+    vendor             TEXT,
+    license            TEXT,
+    tags               TEXT[],
+    extra              JSONB DEFAULT '{}',
+    artifact_reference TEXT,
+    artifact_type      TEXT,
+    project            TEXT,
+    artifact_digest    TEXT,
+    harbor_url         TEXT,
+    created_at         TIMESTAMPTZ DEFAULT NOW(),
+    updated_at         TIMESTAMPTZ DEFAULT NOW()
+);
+{code}
+
+----
+
+h2. Deployment
+
+h3. Prerequisites
+
+* Docker and Docker Compose v2
+* A running Harbor instance
+* A robot account in Harbor with push/pull/delete permissions
+
+h3. Quick Start
+
+{code:language=bash}
+# 1. Clone and configure
+git clone <repo>
+cd software-registration
+cp .env.example .env
+# Edit .env with your Harbor credentials
+
+# 2. Start all services
+docker compose up --build
+
+# 3. Swagger UI available at:
+#    http://localhost:8000/docs
+{code}
+
+h3. Environment Variables
+
+||Variable||Default||Description||
+|{{HARBOR_URL}}|{{https://harbor.example.com}}|Base URL of the Harbor instance|
+|{{HARBOR_USERNAME}}|{{robot$sreg}}|Harbor robot account username|
+|{{HARBOR_PASSWORD}}|{{changeme}}|Harbor robot account secret|
+|{{DATABASE_URL}}|{{postgresql://sreg:sreg@postgres/software_registration}}|PostgreSQL connection string|
+
+h3. Health Checks
+
+Each service exposes {{GET /health → 200 {"status":"ok"}}}. Docker Compose uses these to sequence startup: PostgreSQL must be healthy before metadata-service starts; both downstream services must be healthy before the orchestrator starts.
+
+----
+
+h2. Integrating with a Real Harbor Instance
+
+The artifact service ships with a stub Harbor client at {{artifact-service/harbor_client.py}}. The stub simulates all Harbor API calls and logs them at {{INFO}} level so the system can be developed and tested without a live Harbor.
+
+To connect to a real Harbor instance, replace the {{_simulate_*}} private methods in {{HarborClient}} with real {{httpx}} calls against the [Harbor API v2.0|https://editor.swagger.io/?url=https://raw.githubusercontent.com/goharbor/harbor/main/api/v2.0/swagger.yaml]:
+
+||Stub method||Harbor API endpoint||
+|{{_simulate_check}}|{{GET /projects/{project}/repositories/{repo}/artifacts/{reference}}}|
+|{{_simulate_copy}}|{{POST /projects/{project}/repositories/{repo}/artifacts?from={source}}}|
+|{{_simulate_delete}}|{{DELETE /projects/{project}/repositories/{repo}/artifacts/{reference}}}|
+|{{_simulate_scan}}|{{POST /projects/{project}/repositories/{repo}/artifacts/{reference}/scan}}|
+|{{_simulate_update_labels}}|{{PUT /projects/{project}/repositories/{repo}/artifacts/{reference}/labels}}|
+
+No changes are needed outside of {{harbor_client.py}}.
+
+----
+
+h2. Repository Layout
+
+{code:language=none}
+software-registration/
+├── docker-compose.yml
+├── .env.example
+│
+├── orchestrator/                ← Port 8000, client-facing
+│   ├── main.py                  API routes
+│   ├── saga.py                  Saga coordinator with compensation logic
+│   └── models.py                Request / response Pydantic schemas
+│
+├── metadata-service/            ← Port 8001, internal
+│   ├── main.py                  FastAPI application
+│   ├── service.py               Validation logic and PostgreSQL CRUD
+│   ├── db.py                    asyncpg connection pool + auto-DDL
+│   └── models.py                Internal Pydantic models
+│
+├── artifact-service/            ← Port 8002, internal
+│   ├── main.py                  FastAPI application
+│   ├── service.py               Artifact validation and Harbor orchestration
+│   ├── harbor_client.py         Harbor API client (stub → replace for prod)
+│   ├── store.py                 In-memory registration→digest index
+│   └── models.py                Internal Pydantic models
+│
+└── tests/
+    ├── test_metadata_service.py  Unit tests (no DB required)
+    ├── test_artifact_service.py  Unit tests (no Harbor required)
+    └── test_orchestrator_saga.py Saga tests with mocked downstream services
+{code}
+
+----
+
+h2. Design Decisions & Trade-offs
+
+h3. Saga over 2PC
+
+Two-phase commit requires all participants to hold locks simultaneously, which degrades performance and couples services tightly. The saga pattern trades atomicity for availability: each step commits immediately, and failures trigger explicit compensations. For a registration workflow where operations are seconds-long (security scans, image pulls), saga is the appropriate choice.
+
+h3. Orchestrator owns the registration_id
+
+The {{registration_id}} is minted by the orchestrator before any downstream call. Both the metadata and artifact services store it. This ensures a single canonical ID that clients use for all lifecycle operations, and that compensations can target the correct records by ID.
+
+h3. Security scan gates import
+
+The artifact service runs a Harbor security scan *before* confirming a successful import. If the scan returns {{Critical}} or {{High}} severity, the artifact is deleted from Harbor and a {{422}} is returned. This prevents insecure images from ever appearing as "registered" in the database.
+
+h3. Harbor client stub
+
+The {{harbor_client.py}} stub produces deterministic SHA-256 digests from the input reference. This allows full saga testing — including compensation paths — without a live Harbor instance. The stub is the *only* file that needs replacing when connecting to a real Harbor.
+
+----
+
+h2. Future Work
+
+* *Idempotency keys* — allow clients to retry a failed registration without risk of duplicates.
+* *Async scan* — return {{202 Accepted}} immediately and send a webhook/Slack notification when the scan completes.
+* *Persistent artifact store* — replace the in-memory {{store.py}} with a PostgreSQL table so the artifact service survives restarts.
+* *Alembic migrations* — add schema versioning to the metadata service.
+* *Pagination* — add {{GET /registrations}} list endpoint with cursor pagination.
+* *RBAC* — enforce project-level access control via Harbor robot accounts per team.
